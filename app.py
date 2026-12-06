@@ -20,6 +20,11 @@ E2B_PUBLIC_BASE = (os.environ.get("E2B_PUBLIC_BASE") or "").rstrip("/")
 E2B_SANDBOX_ID = (os.environ.get("E2B_SANDBOX_ID") or "").strip()
 E2B_API_KEY = (os.environ.get("E2B_API_KEY") or "").strip()
 BRIDGE_TOKEN = (os.environ.get("BRIDGE_TOKEN") or "").strip()
+TICK_TOKEN = (os.environ.get("TICK_TOKEN") or "").strip()
+E2B_SNAPSHOT = (os.environ.get("E2B_SNAPSHOT") or "").strip()
+GEMINI_UPSTREAM_PROXY = (os.environ.get("GEMINI_UPSTREAM_PROXY") or "").strip()
+RENDER_API_KEY = (os.environ.get("RENDER_API_KEY") or "").strip()
+RENDER_SERVICE_ID = (os.environ.get("RENDER_SERVICE_ID") or "").strip()
 
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -128,6 +133,13 @@ async def health():
             out["e2b_status"] = r.status_code
             out["e2b_body"] = r.text[:300]
             out["ok"] = r.status_code == 200 and bool(base)
+            try:
+                detail = r.json()
+                out["sandbox_paused"] = bool(detail.get("paused"))
+                if detail.get("pause_reason"):
+                    out["pause_reason"] = detail["pause_reason"]
+            except Exception:
+                pass
         except Exception as exc:
             out["ok"] = False
             out["error"] = f"{type(exc).__name__}: {exc}"
@@ -156,6 +168,19 @@ async def api_review(request: Request):
             {"status": "failed", "error": "question and draft are required"},
             status_code=400,
         )
+    try:
+        hr = await app.state.client.get(base + "/health", timeout=10.0)
+        if hr.status_code == 200 and bool(hr.json().get("paused")):
+            return JSONResponse(
+                {
+                    "status": "failed",
+                    "error": "LOGIN_EXPIRED",
+                    "message": "Gemini 登录已失效，复审已熔断；本轮只能输出“未复审”。",
+                },
+                status_code=409,
+            )
+    except Exception:
+        pass
     try:
         data = await call_e2b_mcp(
             "review_physics_draft",
@@ -347,3 +372,176 @@ async def admin_status(request: Request):
             {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
             status_code=502,
         )
+
+
+def _server_env(base: str) -> dict:
+    envs = {"PUBLIC_BASE_URL": base, "BRIDGE_TOKEN": BRIDGE_TOKEN}
+    if GEMINI_UPSTREAM_PROXY:
+        envs.update(
+            {
+                "GEMINI_PROXY": "http://127.0.0.1:18080",
+                "GEMINI_PROFILE_DIR": "/home/user/gemini-profile",
+                "HTTP_PROXY": "http://127.0.0.1:18080",
+                "HTTPS_PROXY": "http://127.0.0.1:18080",
+                "ALL_PROXY": "http://127.0.0.1:18080",
+                "NO_PROXY": "localhost,127.0.0.1,::1",
+            }
+        )
+    return envs
+
+
+def _renew_sandbox() -> bool:
+    from e2b import Sandbox
+
+    sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+    sbx.set_timeout(3600)
+    return True
+
+
+def _ensure_server_sync(base: str):
+    from e2b import Sandbox
+
+    sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+    handle = sbx.commands.run(
+        "/home/user/venv/bin/python server.py",
+        background=True,
+        cwd="/home/user/physics-review",
+        envs=_server_env(base),
+        timeout=3600,
+    )
+    return getattr(handle, "pid", None)
+
+
+def _rebuild_sync():
+    from e2b import Sandbox
+
+    sbx = Sandbox.create(
+        E2B_SNAPSHOT, timeout=3600, network={"allow_public_traffic": True}
+    )
+    sid = sbx.sandbox_id
+    new_base = f"https://8000-{sid}.e2b.app"
+    sbx.commands.run(
+        "pkill -f '[l]ocal_proxy.py' || true; pkill -f '[p]ython server.py' || true; sleep 1; true",
+        timeout=30,
+    )
+    if GEMINI_UPSTREAM_PROXY:
+        sbx.commands.run(
+            "/home/user/venv/bin/python local_proxy.py",
+            background=True,
+            cwd="/home/user/physics-review",
+            envs={"GEMINI_UPSTREAM_PROXY": GEMINI_UPSTREAM_PROXY, "LOCAL_PROXY_PORT": "18080"},
+            timeout=3600,
+        )
+    sbx.commands.run(
+        "/home/user/venv/bin/python server.py",
+        background=True,
+        cwd="/home/user/physics-review",
+        envs=_server_env(new_base),
+        timeout=3600,
+    )
+    return sid, new_base
+
+
+def _render_env_update(sid: str, base: str) -> None:
+    if not (RENDER_API_KEY and RENDER_SERVICE_ID):
+        return
+    import urllib.request
+
+    headers = {"Authorization": "Bearer " + RENDER_API_KEY, "Content-Type": "application/json"}
+    url = f"https://api.render.com/v1/services/{RENDER_SERVICE_ID}/env-vars"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
+        items = json.loads(resp.read())
+    envs = {i["envVar"]["key"]: i["envVar"]["value"] for i in items}
+    envs["E2B_SANDBOX_ID"] = sid
+    envs["E2B_PUBLIC_BASE"] = base
+    body = json.dumps([{"key": k, "value": v} for k, v in envs.items()]).encode()
+    req = urllib.request.Request(url, data=body, method="PUT", headers=headers)
+    with urllib.request.urlopen(req, timeout=30):
+        pass
+
+
+def _tick_ok(request: Request) -> bool:
+    if not TICK_TOKEN:
+        return False
+    token = request.query_params.get("token", "") or request.headers.get("x-tick-token", "")
+    return secrets.compare_digest(token, TICK_TOKEN)
+
+
+async def _health_ok() -> bool:
+    base = upstream_base()
+    if not base:
+        return False
+    try:
+        r = await app.state.client.get(base + "/health", timeout=15.0)
+        return r.status_code == 200
+    except Exception:
+        return False
+
+
+async def _wait_health(limit: int = 30, delay: float = 2.0) -> bool:
+    for _ in range(limit):
+        if await _health_ok():
+            return True
+        await asyncio.sleep(delay)
+    return False
+
+
+@app.post("/admin/tick")
+async def admin_tick(request: Request):
+    """Called by an external scheduler: renew the sandbox or repair the chain."""
+    global E2B_SANDBOX_ID, E2B_PUBLIC_BASE
+    if not _tick_ok(request):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    if await _health_ok():
+        try:
+            renewed = await asyncio.to_thread(_renew_sandbox)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": True, "action": "healthy_but_renew_failed", "error": f"{type(exc).__name__}: {exc}"},
+                status_code=200,
+            )
+        return {"ok": True, "action": "renewed", "renewed": renewed, "sandbox_id": E2B_SANDBOX_ID}
+
+    base = upstream_base()
+    if base and E2B_SANDBOX_ID:
+        try:
+            pid = await asyncio.to_thread(_ensure_server_sync, base)
+            if await _wait_health():
+                return {"ok": True, "action": "server_restarted", "pid": pid, "sandbox_id": E2B_SANDBOX_ID}
+        except Exception:
+            pass
+
+    if not (E2B_SNAPSHOT and E2B_API_KEY):
+        return JSONResponse(
+            {"ok": False, "action": "rebuild_not_configured", "sandbox_id": E2B_SANDBOX_ID},
+            status_code=503,
+        )
+    try:
+        sid, new_base = await asyncio.to_thread(_rebuild_sync)
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "action": "rebuild_failed", "error": f"{type(exc).__name__}: {exc}"},
+            status_code=502,
+        )
+    E2B_SANDBOX_ID = sid
+    E2B_PUBLIC_BASE = new_base
+    try:
+        await asyncio.to_thread(_render_env_update, sid, new_base)
+    except Exception as exc:
+        log.warning("render env update failed: %s", exc)
+    healthy = await _wait_health(limit=40)
+    return JSONResponse(
+        {
+            "ok": healthy,
+            "action": "rebuilt",
+            "sandbox_id": sid,
+            "base": new_base,
+        },
+        status_code=200 if healthy else 504,
+    )
+
+
+@app.get("/admin/tick")
+async def admin_tick_get(request: Request):
+    return await admin_tick(request)
+

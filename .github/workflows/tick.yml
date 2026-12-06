@@ -1,0 +1,16 @@
+name: physics-bridge-tick
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: bridge-tick
+  cancel-in-progress: false
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Keep sandbox warm
+        run: |
+          curl -fsS --retry 2 --max-time 120 "https://physics-review-bridge.onrender.com/admin/tick?token=${{ secrets.TICK_TOKEN }}"
