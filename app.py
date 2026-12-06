@@ -157,7 +157,7 @@ async def admin_ensure(request: Request):
             background=True,
             cwd="/home/user/physics-review",
             envs={"PUBLIC_BASE_URL": base},
-            timeout=30,
+            timeout=3600,
         )
         return getattr(handle, "pid", None)
 
