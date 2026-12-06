@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import secrets
@@ -9,6 +10,8 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("physics-review-bridge")
@@ -47,6 +50,44 @@ def internal_headers() -> dict:
     return {"x-bridge-token": BRIDGE_TOKEN} if BRIDGE_TOKEN else {}
 
 
+async def call_e2b_mcp(tool_name: str, arguments: dict, timeout: float = 240.0) -> dict:
+    """Call the E2B FastMCP server through a real MCP client session."""
+    base = upstream_base()
+    if not base:
+        raise RuntimeError("E2B endpoint is not configured")
+    async with streamablehttp_client(
+        base + "/mcp",
+        headers=internal_headers(),
+        timeout=timeout,
+    ) as (read, write, _):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool(tool_name, arguments)
+            if result.isError:
+                detail = " ".join(
+                    getattr(item, "text", "") for item in result.content
+                ).strip()
+                raise RuntimeError(detail or f"MCP tool {tool_name} failed")
+            data = result.structuredContent
+            if isinstance(data, dict):
+                if set(data) == {"result"} and isinstance(data["result"], dict):
+                    return data["result"]
+                return data
+            for item in result.content:
+                text = getattr(item, "text", "")
+                try:
+                    parsed = json.loads(text)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(parsed, dict):
+                    return parsed
+            raise RuntimeError(f"MCP tool {tool_name} returned no structured result")
+
+
+def mcp_response(data: dict, tool_name: str) -> JSONResponse:
+    return JSONResponse({**data, "transport": "mcp", "mcp_tool": tool_name})
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.client = httpx.AsyncClient(
@@ -79,6 +120,7 @@ async def health():
         "e2b_base": base,
         "sandbox_id": E2B_SANDBOX_ID,
         "auth_required": bool(BRIDGE_TOKEN),
+        "review_transport": "mcp",
     }
     if base:
         try:
@@ -115,29 +157,18 @@ async def api_review(request: Request):
             status_code=400,
         )
     try:
-        r = await app.state.client.post(
-            base + "/review",
-            json={"question": question, "draft": draft},
-            headers=internal_headers(),
-            timeout=210.0,
+        data = await call_e2b_mcp(
+            "review_physics_draft",
+            {"question": question, "draft": draft},
+            timeout=240.0,
         )
     except Exception as exc:
-        log.warning("review upstream failed: %s", exc)
+        log.warning("review MCP failed: %s", exc)
         return JSONResponse(
-            {"status": "failed", "error": f"E2B unreachable: {type(exc).__name__}: {exc}"},
+            {"status": "failed", "transport": "mcp", "error": f"MCP review failed: {type(exc).__name__}: {exc}"},
             status_code=502,
         )
-    if r.status_code != 200:
-        return JSONResponse(
-            {
-                "status": "failed",
-                "error": "E2B review failed",
-                "upstream_status": r.status_code,
-                "upstream_body": r.text[:300],
-            },
-            status_code=502,
-        )
-    return JSONResponse(r.json())
+    return mcp_response(data, "review_physics_draft")
 
 
 @app.post("/api/publish")
@@ -161,29 +192,18 @@ async def api_publish(request: Request):
             status_code=400,
         )
     try:
-        r = await app.state.client.post(
-            base + "/publish",
-            json={"review_id": review_id, "final_answer": final_answer},
-            headers=internal_headers(),
-            timeout=60.0,
+        data = await call_e2b_mcp(
+            "publish_physics_final",
+            {"review_id": review_id, "final_answer": final_answer},
+            timeout=90.0,
         )
     except Exception as exc:
-        log.warning("publish upstream failed: %s", exc)
+        log.warning("publish MCP failed: %s", exc)
         return JSONResponse(
-            {"published": False, "status": "error", "error": f"E2B unreachable: {type(exc).__name__}: {exc}"},
+            {"published": False, "transport": "mcp", "status": "error", "error": f"MCP publish failed: {type(exc).__name__}: {exc}"},
             status_code=502,
         )
-    if r.status_code != 200:
-        return JSONResponse(
-            {
-                "published": False,
-                "status": "error",
-                "upstream_status": r.status_code,
-                "upstream_body": r.text[:300],
-            },
-            status_code=502,
-        )
-    return JSONResponse(r.json())
+    return mcp_response(data, "publish_physics_final")
 
 
 @app.get("/api/status/{review_id}")
@@ -193,24 +213,17 @@ async def api_status(review_id: str, request: Request):
     if not base:
         raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
     try:
-        r = await app.state.client.get(
-            base + f"/review/{review_id}",
-            headers=internal_headers(),
-            timeout=15.0,
+        data = await call_e2b_mcp(
+            "get_physics_review",
+            {"review_id": review_id},
+            timeout=30.0,
         )
     except Exception as exc:
         return JSONResponse(
-            {"found": False, "error": f"E2B unreachable: {type(exc).__name__}: {exc}"},
+            {"found": False, "transport": "mcp", "error": f"MCP status failed: {type(exc).__name__}: {exc}"},
             status_code=502,
         )
-    if r.status_code == 404:
-        return JSONResponse({"found": False, "review_id": review_id}, status_code=404)
-    if r.status_code != 200:
-        return JSONResponse(
-            {"found": False, "error": "E2B status failed", "upstream_status": r.status_code},
-            status_code=502,
-        )
-    return JSONResponse(r.json())
+    return mcp_response(data, "get_physics_review")
 
 
 @app.api_route("/mcp", methods=["GET", "POST", "DELETE", "OPTIONS"])
