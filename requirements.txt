@@ -1,5 +1,5 @@
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
-httpx==0.28.1
-e2b==2.66.0
+fastapi
+uvicorn[standard]
+httpx
+e2b
 mcp==1.30.0
