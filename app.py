@@ -34,6 +34,7 @@ IDLE_PAUSE_SECONDS = int(os.environ.get("IDLE_PAUSE_SECONDS", "900"))
 _alerted_pause_at = ""
 _last_activity = time.time()
 _sandbox_paused = False
+_sandbox_lock = asyncio.Lock()
 
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -109,6 +110,8 @@ async def lifespan(app: FastAPI):
         follow_redirects=False,
     )
     log.info("bridge starting; e2b=%s sandbox=%s", upstream_base(), E2B_SANDBOX_ID)
+    if not BRIDGE_TOKEN:
+        log.warning("BRIDGE_TOKEN is empty; public endpoints are unauthenticated")
     try:
         yield
     finally:
@@ -387,47 +390,48 @@ async def admin_ensure(request: Request):
         raise HTTPException(status_code=400, detail="E2B_SANDBOX_ID is not set")
     if not E2B_API_KEY:
         raise HTTPException(status_code=400, detail="E2B_API_KEY is not set")
-    base = upstream_base()
-    if not base:
-        raise HTTPException(status_code=400, detail="E2B_PUBLIC_BASE is not set")
-    try:
-        r = await app.state.client.get(base + "/health", timeout=15.0)
-        if r.status_code == 200:
-            return {"ok": True, "action": "already_healthy", "health": r.text[:300]}
-    except Exception:
-        pass
-    from e2b import Sandbox
-
-    def start_server():
-        sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
-        handle = sbx.commands.run(
-            "/home/user/venv/bin/python server.py",
-            background=True,
-            cwd="/home/user/physics-review",
-            envs={"PUBLIC_BASE_URL": base, "BRIDGE_TOKEN": BRIDGE_TOKEN},
-            timeout=3600,
-        )
-        return getattr(handle, "pid", None)
-
-    try:
-        pid = await asyncio.to_thread(start_server)
-    except Exception as exc:
-        return JSONResponse(
-            {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-            status_code=502,
-        )
-    for _ in range(30):
-        await asyncio.sleep(2)
+    async with _sandbox_lock:
+        base = upstream_base()
+        if not base:
+            raise HTTPException(status_code=400, detail="E2B_PUBLIC_BASE is not set")
         try:
-            r = await app.state.client.get(base + "/health", timeout=10.0)
+            r = await app.state.client.get(base + "/health", timeout=15.0)
             if r.status_code == 200:
-                return {"ok": True, "action": "started", "pid": pid, "health": r.text[:300]}
+                return {"ok": True, "action": "already_healthy", "health": r.text[:300]}
         except Exception:
             pass
-    return JSONResponse(
-        {"ok": False, "action": "started_but_not_healthy", "pid": pid},
-        status_code=504,
-    )
+        from e2b import Sandbox
+
+        def start_server():
+            sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+            handle = sbx.commands.run(
+                "/home/user/venv/bin/python server.py",
+                background=True,
+                cwd="/home/user/physics-review",
+                envs={"PUBLIC_BASE_URL": base, "BRIDGE_TOKEN": BRIDGE_TOKEN},
+                timeout=3600,
+            )
+            return getattr(handle, "pid", None)
+
+        try:
+            pid = await asyncio.to_thread(start_server)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                status_code=502,
+            )
+        for _ in range(30):
+            await asyncio.sleep(2)
+            try:
+                r = await app.state.client.get(base + "/health", timeout=10.0)
+                if r.status_code == 200:
+                    return {"ok": True, "action": "started", "pid": pid, "health": r.text[:300]}
+            except Exception:
+                pass
+        return JSONResponse(
+            {"ok": False, "action": "started_but_not_healthy", "pid": pid},
+            status_code=504,
+        )
 
 
 @app.get("/admin/status")
@@ -446,14 +450,15 @@ async def admin_status(request: Request):
         )
         return r.stdout
 
-    try:
-        text = await asyncio.to_thread(inspect)
-        return {"ok": True, "sandbox_id": E2B_SANDBOX_ID, "output": text}
-    except Exception as exc:
-        return JSONResponse(
-            {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
-            status_code=502,
-        )
+    async with _sandbox_lock:
+        try:
+            text = await asyncio.to_thread(inspect)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                status_code=502,
+            )
+    return {"ok": True, "sandbox_id": E2B_SANDBOX_ID, "output": text}
 
 
 def _server_env(base: str) -> dict:
@@ -496,16 +501,19 @@ async def _ensure_awake() -> None:
     global _sandbox_paused
     if not E2B_SANDBOX_ID:
         return
-    if not _sandbox_paused and await _health_ok():
-        return
-    try:
-        await asyncio.to_thread(_wake_sandbox)
-    except Exception as exc:
-        log.warning("wake sandbox failed: %s", exc)
-        return
-    if await _wait_health(limit=20):
-        _sandbox_paused = False
-        _touch()
+    async with _sandbox_lock:
+        # Double-check after acquiring the lock: another request may have
+        # already woken or rebuilt the sandbox while this one was waiting.
+        if not _sandbox_paused and await _health_ok():
+            return
+        try:
+            await asyncio.to_thread(_wake_sandbox)
+        except Exception as exc:
+            log.warning("wake sandbox failed: %s", exc)
+            return
+        if await _wait_health(limit=20):
+            _sandbox_paused = False
+            _touch()
 
 
 def _renew_sandbox() -> bool:
@@ -530,34 +538,54 @@ def _ensure_server_sync(base: str):
     return getattr(handle, "pid", None)
 
 
+def _kill_sandbox(sid: str) -> None:
+    if not sid:
+        return
+    from e2b import Sandbox
+
+    try:
+        # API-level delete; does not connect to or wake the old sandbox.
+        Sandbox._cls_kill(sid)
+    except Exception as exc:
+        log.info("kill old sandbox %s ignored: %s", sid, exc)
+
+
 def _rebuild_sync():
     from e2b import Sandbox
 
+    old_sid = E2B_SANDBOX_ID
     sbx = Sandbox.create(
         E2B_SNAPSHOT, timeout=3600, network={"allow_public_traffic": True}
     )
     sid = sbx.sandbox_id
     new_base = f"https://8000-{sid}.e2b.app"
-    sbx.commands.run(
-        "pkill -f '[l]ocal_proxy.py' || true; pkill -f '[p]ython server.py' || true; sleep 1; true",
-        timeout=30,
-    )
-    if GEMINI_UPSTREAM_PROXY:
+    try:
         sbx.commands.run(
-            "/home/user/venv/bin/python local_proxy.py",
+            "pkill -f '[l]ocal_proxy.py' || true; pkill -f '[p]ython server.py' || true; sleep 1; true",
+            timeout=30,
+        )
+        if GEMINI_UPSTREAM_PROXY:
+            sbx.commands.run(
+                "/home/user/venv/bin/python local_proxy.py",
+                background=True,
+                cwd="/home/user/physics-review",
+                envs={"GEMINI_UPSTREAM_PROXY": GEMINI_UPSTREAM_PROXY, "LOCAL_PROXY_PORT": "18080"},
+                timeout=3600,
+            )
+        sbx.commands.run(
+            "/home/user/venv/bin/python server.py",
             background=True,
             cwd="/home/user/physics-review",
-            envs={"GEMINI_UPSTREAM_PROXY": GEMINI_UPSTREAM_PROXY, "LOCAL_PROXY_PORT": "18080"},
+            envs=_server_env(new_base),
             timeout=3600,
         )
-    sbx.commands.run(
-        "/home/user/venv/bin/python server.py",
-        background=True,
-        cwd="/home/user/physics-review",
-        envs=_server_env(new_base),
-        timeout=3600,
-    )
-    return sid, new_base
+        return sid, new_base, old_sid
+    except Exception:
+        try:
+            sbx.kill()
+        except Exception:
+            pass
+        raise
 
 
 def _render_env_update(sid: str, base: str) -> None:
@@ -610,70 +638,90 @@ async def admin_tick(request: Request, background_tasks: BackgroundTasks):
     global E2B_SANDBOX_ID, E2B_PUBLIC_BASE, _sandbox_paused
     if not _tick_ok(request):
         raise HTTPException(status_code=401, detail="unauthorized")
-    if _sandbox_paused:
-        return {"ok": True, "action": "idle_paused", "sandbox_id": E2B_SANDBOX_ID}
-    if await _health_ok():
-        idle_seconds = int(time.time() - _last_activity)
-        if idle_seconds >= IDLE_PAUSE_SECONDS:
+
+    # Serialize wake / restart / rebuild. A request retry and the 10-minute
+    # tick must never create two sandboxes at the same time.
+    async with _sandbox_lock:
+        if _sandbox_paused:
+            return {"ok": True, "action": "idle_paused", "sandbox_id": E2B_SANDBOX_ID}
+        if await _health_ok():
+            idle_seconds = int(time.time() - _last_activity)
+            if idle_seconds >= IDLE_PAUSE_SECONDS:
+                try:
+                    paused = await asyncio.to_thread(_pause_sandbox)
+                    _sandbox_paused = bool(paused)
+                    return {
+                        "ok": True,
+                        "action": "paused_idle",
+                        "idle_seconds": idle_seconds,
+                        "sandbox_id": E2B_SANDBOX_ID,
+                    }
+                except Exception as exc:
+                    log.warning("pause failed: %s", exc)
             try:
-                paused = await asyncio.to_thread(_pause_sandbox)
-                _sandbox_paused = bool(paused)
-                return {
-                    "ok": True,
-                    "action": "paused_idle",
-                    "idle_seconds": idle_seconds,
-                    "sandbox_id": E2B_SANDBOX_ID,
-                }
+                renewed = await asyncio.to_thread(_renew_sandbox)
             except Exception as exc:
-                log.warning("pause failed: %s", exc)
+                return JSONResponse(
+                    {"ok": True, "action": "healthy_but_renew_failed", "error": f"{type(exc).__name__}: {exc}"},
+                    status_code=200,
+                )
+            return {"ok": True, "action": "renewed", "renewed": renewed, "sandbox_id": E2B_SANDBOX_ID}
+
+        base = upstream_base()
+        if base and E2B_SANDBOX_ID:
+            try:
+                pid = await asyncio.to_thread(_ensure_server_sync, base)
+                if await _wait_health():
+                    return {"ok": True, "action": "server_restarted", "pid": pid, "sandbox_id": E2B_SANDBOX_ID}
+            except Exception:
+                pass
+
+        if not (E2B_SNAPSHOT and E2B_API_KEY):
+            return JSONResponse(
+                {"ok": False, "action": "rebuild_not_configured", "sandbox_id": E2B_SANDBOX_ID},
+                status_code=503,
+            )
+        old_base = upstream_base()
         try:
-            renewed = await asyncio.to_thread(_renew_sandbox)
+            sid, new_base, old_sid = await asyncio.to_thread(_rebuild_sync)
         except Exception as exc:
             return JSONResponse(
-                {"ok": True, "action": "healthy_but_renew_failed", "error": f"{type(exc).__name__}: {exc}"},
-                status_code=200,
+                {"ok": False, "action": "rebuild_failed", "error": f"{type(exc).__name__}: {exc}"},
+                status_code=502,
             )
-        return {"ok": True, "action": "renewed", "renewed": renewed, "sandbox_id": E2B_SANDBOX_ID}
-
-    base = upstream_base()
-    if base and E2B_SANDBOX_ID:
-        try:
-            pid = await asyncio.to_thread(_ensure_server_sync, base)
-            if await _wait_health():
-                return {"ok": True, "action": "server_restarted", "pid": pid, "sandbox_id": E2B_SANDBOX_ID}
-        except Exception:
-            pass
-
-    if not (E2B_SNAPSHOT and E2B_API_KEY):
+        E2B_SANDBOX_ID = sid
+        E2B_PUBLIC_BASE = new_base
+        healthy = await _wait_health(limit=40)
+        if healthy:
+            if old_sid and old_sid != sid:
+                try:
+                    await asyncio.to_thread(_kill_sandbox, old_sid)
+                except Exception as exc:
+                    log.warning("kill old sandbox failed: %s", exc)
+            background_tasks.add_task(_render_env_update, sid, new_base)
+        else:
+            # New sandbox never became healthy: restore the old target and
+            # delete the new one so it cannot become a zombie.
+            E2B_SANDBOX_ID = old_sid
+            E2B_PUBLIC_BASE = old_base
+            try:
+                await asyncio.to_thread(_kill_sandbox, sid)
+            except Exception as exc:
+                log.warning("kill failed sandbox failed: %s", exc)
         return JSONResponse(
-            {"ok": False, "action": "rebuild_not_configured", "sandbox_id": E2B_SANDBOX_ID},
-            status_code=503,
+            {
+                "ok": healthy,
+                "action": "rebuilt",
+                "sandbox_id": sid if healthy else old_sid,
+                "base": new_base if healthy else old_base,
+            },
+            status_code=200 if healthy else 504,
         )
-    try:
-        sid, new_base = await asyncio.to_thread(_rebuild_sync)
-    except Exception as exc:
-        return JSONResponse(
-            {"ok": False, "action": "rebuild_failed", "error": f"{type(exc).__name__}: {exc}"},
-            status_code=502,
-        )
-    E2B_SANDBOX_ID = sid
-    E2B_PUBLIC_BASE = new_base
-    background_tasks.add_task(_render_env_update, sid, new_base)
-    healthy = await _wait_health(limit=40)
-    return JSONResponse(
-        {
-            "ok": healthy,
-            "action": "rebuilt",
-            "sandbox_id": sid,
-            "base": new_base,
-        },
-        status_code=200 if healthy else 504,
-    )
 
 
 @app.get("/admin/tick")
-async def admin_tick_get(request: Request):
-    return await admin_tick(request)
+async def admin_tick_get(request: Request, background_tasks: BackgroundTasks):
+    return await admin_tick(request, background_tasks)
 
 
 @app.post("/admin/pause")
@@ -681,10 +729,11 @@ async def admin_pause(request: Request):
     global _sandbox_paused
     if not _tick_ok(request):
         raise HTTPException(status_code=401, detail="unauthorized")
-    try:
-        _sandbox_paused = bool(await asyncio.to_thread(_pause_sandbox))
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=502)
+    async with _sandbox_lock:
+        try:
+            _sandbox_paused = bool(await asyncio.to_thread(_pause_sandbox))
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=502)
     return {"ok": True, "action": "paused", "paused": _sandbox_paused, "sandbox_id": E2B_SANDBOX_ID}
 
 
@@ -693,13 +742,14 @@ async def admin_wake(request: Request):
     global _sandbox_paused
     if not _tick_ok(request):
         raise HTTPException(status_code=401, detail="unauthorized")
-    try:
-        await asyncio.to_thread(_wake_sandbox)
-    except Exception as exc:
-        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=502)
-    healthy = await _wait_health(limit=20)
-    if healthy:
-        _sandbox_paused = False
-    _touch()
+    async with _sandbox_lock:
+        try:
+            await asyncio.to_thread(_wake_sandbox)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=502)
+        healthy = await _wait_health(limit=20)
+        if healthy:
+            _sandbox_paused = False
+        _touch()
     return {"ok": healthy, "action": "woke", "healthy": healthy, "sandbox_id": E2B_SANDBOX_ID}
 
