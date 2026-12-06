@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: physics-review-bridge
+    runtime: python
+    plan: free
+    region: oregon
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: E2B_PUBLIC_BASE
+        sync: false
+      - key: E2B_SANDBOX_ID
+        sync: false
+      - key: E2B_API_KEY
+        sync: false
+      - key: BRIDGE_TOKEN
+        sync: false
