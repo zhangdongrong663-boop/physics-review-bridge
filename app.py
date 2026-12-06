@@ -7,6 +7,7 @@ from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 logging.basicConfig(level=logging.INFO)
@@ -42,6 +43,10 @@ def upstream_base() -> str:
     return ""
 
 
+def internal_headers() -> dict:
+    return {"x-bridge-token": BRIDGE_TOKEN} if BRIDGE_TOKEN else {}
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.client = httpx.AsyncClient(
@@ -56,6 +61,13 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="physics-review-bridge", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
 
 
 @app.get("/health")
@@ -80,6 +92,127 @@ async def health():
     return JSONResponse(out)
 
 
+@app.get("/api/health")
+async def api_health():
+    return await health()
+
+
+@app.post("/api/review")
+async def api_review(request: Request):
+    require_auth(request)
+    base = upstream_base()
+    if not base:
+        raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"status": "failed", "error": "invalid json"}, status_code=400)
+    question = str(payload.get("question") or "").strip()
+    draft = str(payload.get("draft") or "").strip()
+    if not question or not draft:
+        return JSONResponse(
+            {"status": "failed", "error": "question and draft are required"},
+            status_code=400,
+        )
+    try:
+        r = await app.state.client.post(
+            base + "/review",
+            json={"question": question, "draft": draft},
+            headers=internal_headers(),
+            timeout=210.0,
+        )
+    except Exception as exc:
+        log.warning("review upstream failed: %s", exc)
+        return JSONResponse(
+            {"status": "failed", "error": f"E2B unreachable: {type(exc).__name__}: {exc}"},
+            status_code=502,
+        )
+    if r.status_code != 200:
+        return JSONResponse(
+            {
+                "status": "failed",
+                "error": "E2B review failed",
+                "upstream_status": r.status_code,
+                "upstream_body": r.text[:300],
+            },
+            status_code=502,
+        )
+    return JSONResponse(r.json())
+
+
+@app.post("/api/publish")
+async def api_publish(request: Request):
+    require_auth(request)
+    base = upstream_base()
+    if not base:
+        raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse(
+            {"published": False, "status": "invalid_json"},
+            status_code=400,
+        )
+    review_id = str(payload.get("review_id") or "").strip()
+    final_answer = str(payload.get("final_answer") or "").strip()
+    if not review_id or not final_answer:
+        return JSONResponse(
+            {"published": False, "status": "invalid_input", "error": "review_id and final_answer are required"},
+            status_code=400,
+        )
+    try:
+        r = await app.state.client.post(
+            base + "/publish",
+            json={"review_id": review_id, "final_answer": final_answer},
+            headers=internal_headers(),
+            timeout=60.0,
+        )
+    except Exception as exc:
+        log.warning("publish upstream failed: %s", exc)
+        return JSONResponse(
+            {"published": False, "status": "error", "error": f"E2B unreachable: {type(exc).__name__}: {exc}"},
+            status_code=502,
+        )
+    if r.status_code != 200:
+        return JSONResponse(
+            {
+                "published": False,
+                "status": "error",
+                "upstream_status": r.status_code,
+                "upstream_body": r.text[:300],
+            },
+            status_code=502,
+        )
+    return JSONResponse(r.json())
+
+
+@app.get("/api/status/{review_id}")
+async def api_status(review_id: str, request: Request):
+    require_auth(request)
+    base = upstream_base()
+    if not base:
+        raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
+    try:
+        r = await app.state.client.get(
+            base + f"/review/{review_id}",
+            headers=internal_headers(),
+            timeout=15.0,
+        )
+    except Exception as exc:
+        return JSONResponse(
+            {"found": False, "error": f"E2B unreachable: {type(exc).__name__}: {exc}"},
+            status_code=502,
+        )
+    if r.status_code == 404:
+        return JSONResponse({"found": False, "review_id": review_id}, status_code=404)
+    if r.status_code != 200:
+        return JSONResponse(
+            {"found": False, "error": "E2B status failed", "upstream_status": r.status_code},
+            status_code=502,
+        )
+    return JSONResponse(r.json())
+
+
 @app.api_route("/mcp", methods=["GET", "POST", "DELETE", "OPTIONS"])
 @app.api_route("/mcp/", methods=["GET", "POST", "DELETE", "OPTIONS"])
 async def mcp(request: Request):
@@ -87,7 +220,6 @@ async def mcp(request: Request):
     base = upstream_base()
     if not base:
         raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
-
     body = await request.body()
     headers = {
         k: v for k, v in request.headers.items()
@@ -95,7 +227,6 @@ async def mcp(request: Request):
     }
     headers["host"] = urlparse(base).netloc
     headers["content-type"] = request.headers.get("content-type", "application/json")
-
     try:
         upstream = app.state.client.build_request(
             request.method, base + "/mcp", headers=headers, content=body
@@ -107,7 +238,6 @@ async def mcp(request: Request):
             {"error": f"E2B unreachable: {type(exc).__name__}: {exc}"},
             status_code=502,
         )
-
     resp_headers = {
         k: v for k, v in resp.headers.items()
         if k.lower() not in HOP_BY_HOP
@@ -140,14 +270,12 @@ async def admin_ensure(request: Request):
     base = upstream_base()
     if not base:
         raise HTTPException(status_code=400, detail="E2B_PUBLIC_BASE is not set")
-
     try:
         r = await app.state.client.get(base + "/health", timeout=15.0)
         if r.status_code == 200:
             return {"ok": True, "action": "already_healthy", "health": r.text[:300]}
     except Exception:
         pass
-
     from e2b import Sandbox
 
     def start_server():
@@ -156,7 +284,7 @@ async def admin_ensure(request: Request):
             "/home/user/venv/bin/python server.py",
             background=True,
             cwd="/home/user/physics-review",
-            envs={"PUBLIC_BASE_URL": base},
+            envs={"PUBLIC_BASE_URL": base, "BRIDGE_TOKEN": BRIDGE_TOKEN},
             timeout=3600,
         )
         return getattr(handle, "pid", None)
@@ -168,7 +296,6 @@ async def admin_ensure(request: Request):
             {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
             status_code=502,
         )
-
     for _ in range(30):
         await asyncio.sleep(2)
         try:
@@ -188,7 +315,6 @@ async def admin_status(request: Request):
     require_auth(request)
     if not E2B_SANDBOX_ID or not E2B_API_KEY:
         raise HTTPException(status_code=400, detail="E2B sandbox is not configured")
-
     from e2b import Sandbox
 
     def inspect():
