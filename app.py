@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import secrets
+import time
 from contextlib import asynccontextmanager
 from urllib.parse import quote, urlparse
 
@@ -29,7 +30,10 @@ BARK_KEY = (os.environ.get("BARK_KEY") or "").strip()
 PUSHPLUS_TOKEN = (os.environ.get("PUSHPLUS_TOKEN") or "").strip()
 SERVERCHAN_KEY = (os.environ.get("SERVERCHAN_KEY") or "").strip()
 ALERT_WEBHOOK = (os.environ.get("ALERT_WEBHOOK") or "").strip()
+IDLE_PAUSE_SECONDS = int(os.environ.get("IDLE_PAUSE_SECONDS", "900"))
 _alerted_pause_at = ""
+_last_activity = time.time()
+_sandbox_paused = False
 
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -157,17 +161,18 @@ async def _send_alert(title: str, body: str) -> None:
             log.warning("alert channel failed: %s", item)
 
 
-def _maybe_alert(reason: str, paused_at: str) -> None:
+def _maybe_alert(reason: str, paused_at: str, code: str = "LOGIN") -> None:
     global _alerted_pause_at
     if not paused_at or paused_at == _alerted_pause_at:
         return
     _alerted_pause_at = paused_at
-    asyncio.create_task(
-        _send_alert(
-            "Gemini 复审已熔断",
-            f"Cookie 已过期，请重新登录小号。时间：{paused_at} 原因：{reason or 'LOGIN_EXPIRED'}",
-        )
-    )
+    if code == "PROXY":
+        title = "Gemini 熔断：上游代理不通"
+        body = f"代理连续不可用，请检查住宅 SOCKS5。时间：{paused_at} 原因：{reason or 'UPSTREAM_PROXY'}"
+    else:
+        title = "Gemini 熔断：Cookie 已过期"
+        body = f"请重新登录小号。时间：{paused_at} 原因：{reason or 'LOGIN_EXPIRED'}"
+    asyncio.create_task(_send_alert(title, body))
 
 
 @app.get("/health")
@@ -191,10 +196,15 @@ async def health():
             try:
                 detail = r.json()
                 out["sandbox_paused"] = bool(detail.get("paused"))
+                out["pause_code"] = detail.get("pause_code", "")
                 if detail.get("pause_reason"):
                     out["pause_reason"] = detail["pause_reason"]
                 if detail.get("paused"):
-                    _maybe_alert(detail.get("pause_reason", ""), detail.get("paused_at", ""))
+                    _maybe_alert(
+                        detail.get("pause_reason", ""),
+                        detail.get("paused_at", ""),
+                        detail.get("pause_code", "LOGIN"),
+                    )
             except Exception:
                 pass
         except Exception as exc:
@@ -214,6 +224,8 @@ async def api_review(request: Request):
     base = upstream_base()
     if not base:
         raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
+    _touch()
+    await _ensure_awake()
     try:
         payload = await request.json()
     except Exception:
@@ -229,12 +241,17 @@ async def api_review(request: Request):
         hr = await app.state.client.get(base + "/health", timeout=10.0)
         if hr.status_code == 200 and bool(hr.json().get("paused")):
             detail = hr.json()
-            _maybe_alert(detail.get("pause_reason", ""), detail.get("paused_at", ""))
+            code = detail.get("pause_code") or "LOGIN"
+            _maybe_alert(detail.get("pause_reason", ""), detail.get("paused_at", ""), code)
+            if code == "PROXY":
+                message = "上游代理不可用，复审已熔断；本轮只能输出“未复审”。"
+            else:
+                message = "Gemini 登录已失效，复审已熔断；本轮只能输出“未复审”。"
             return JSONResponse(
                 {
                     "status": "failed",
-                    "error": "LOGIN_EXPIRED",
-                    "message": "Gemini 登录已失效，复审已熔断；本轮只能输出“未复审”。",
+                    "error": code if code != "LOGIN" else "LOGIN_EXPIRED",
+                    "message": message,
                 },
                 status_code=409,
             )
@@ -261,6 +278,8 @@ async def api_publish(request: Request):
     base = upstream_base()
     if not base:
         raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
+    _touch()
+    await _ensure_awake()
     try:
         payload = await request.json()
     except Exception:
@@ -296,6 +315,8 @@ async def api_status(review_id: str, request: Request):
     base = upstream_base()
     if not base:
         raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
+    _touch()
+    await _ensure_awake()
     try:
         data = await call_e2b_mcp(
             "get_physics_review",
@@ -317,6 +338,8 @@ async def mcp(request: Request):
     base = upstream_base()
     if not base:
         raise HTTPException(status_code=503, detail="E2B endpoint is not configured")
+    _touch()
+    await _ensure_awake()
     body = await request.body()
     headers = {
         k: v for k, v in request.headers.items()
@@ -449,6 +472,42 @@ def _server_env(base: str) -> dict:
     return envs
 
 
+def _pause_sandbox() -> bool:
+    from e2b import Sandbox
+
+    sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+    return bool(sbx.pause())
+
+
+def _wake_sandbox() -> bool:
+    from e2b import Sandbox
+
+    sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+    sbx.set_timeout(3600)
+    return True
+
+
+def _touch() -> None:
+    global _last_activity
+    _last_activity = time.time()
+
+
+async def _ensure_awake() -> None:
+    global _sandbox_paused
+    if not E2B_SANDBOX_ID:
+        return
+    if not _sandbox_paused and await _health_ok():
+        return
+    try:
+        await asyncio.to_thread(_wake_sandbox)
+    except Exception as exc:
+        log.warning("wake sandbox failed: %s", exc)
+        return
+    if await _wait_health(limit=20):
+        _sandbox_paused = False
+        _touch()
+
+
 def _renew_sandbox() -> bool:
     from e2b import Sandbox
 
@@ -551,7 +610,22 @@ async def admin_tick(request: Request, background_tasks: BackgroundTasks):
     global E2B_SANDBOX_ID, E2B_PUBLIC_BASE
     if not _tick_ok(request):
         raise HTTPException(status_code=401, detail="unauthorized")
+    if _sandbox_paused:
+        return {"ok": True, "action": "idle_paused", "sandbox_id": E2B_SANDBOX_ID}
     if await _health_ok():
+        idle_seconds = int(time.time() - _last_activity)
+        if idle_seconds >= IDLE_PAUSE_SECONDS:
+            try:
+                paused = await asyncio.to_thread(_pause_sandbox)
+                _sandbox_paused = bool(paused)
+                return {
+                    "ok": True,
+                    "action": "paused_idle",
+                    "idle_seconds": idle_seconds,
+                    "sandbox_id": E2B_SANDBOX_ID,
+                }
+            except Exception as exc:
+                log.warning("pause failed: %s", exc)
         try:
             renewed = await asyncio.to_thread(_renew_sandbox)
         except Exception as exc:
@@ -600,4 +674,32 @@ async def admin_tick(request: Request, background_tasks: BackgroundTasks):
 @app.get("/admin/tick")
 async def admin_tick_get(request: Request):
     return await admin_tick(request)
+
+
+@app.post("/admin/pause")
+async def admin_pause(request: Request):
+    global _sandbox_paused
+    if not _tick_ok(request):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        _sandbox_paused = bool(await asyncio.to_thread(_pause_sandbox))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=502)
+    return {"ok": True, "action": "paused", "paused": _sandbox_paused, "sandbox_id": E2B_SANDBOX_ID}
+
+
+@app.post("/admin/wake")
+async def admin_wake(request: Request):
+    global _sandbox_paused
+    if not _tick_ok(request):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        await asyncio.to_thread(_wake_sandbox)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=502)
+    healthy = await _wait_health(limit=20)
+    if healthy:
+        _sandbox_paused = False
+    _touch()
+    return {"ok": healthy, "action": "woke", "healthy": healthy, "sandbox_id": E2B_SANDBOX_ID}
 
