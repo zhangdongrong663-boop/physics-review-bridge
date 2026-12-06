@@ -607,7 +607,7 @@ async def _wait_health(limit: int = 30, delay: float = 2.0) -> bool:
 @app.post("/admin/tick")
 async def admin_tick(request: Request, background_tasks: BackgroundTasks):
     """Called by an external scheduler: renew the sandbox or repair the chain."""
-    global E2B_SANDBOX_ID, E2B_PUBLIC_BASE
+    global E2B_SANDBOX_ID, E2B_PUBLIC_BASE, _sandbox_paused
     if not _tick_ok(request):
         raise HTTPException(status_code=401, detail="unauthorized")
     if _sandbox_paused:
