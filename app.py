@@ -4,10 +4,10 @@ import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from mcp import ClientSession
@@ -25,6 +25,11 @@ E2B_SNAPSHOT = (os.environ.get("E2B_SNAPSHOT") or "").strip()
 GEMINI_UPSTREAM_PROXY = (os.environ.get("GEMINI_UPSTREAM_PROXY") or "").strip()
 RENDER_API_KEY = (os.environ.get("RENDER_API_KEY") or "").strip()
 RENDER_SERVICE_ID = (os.environ.get("RENDER_SERVICE_ID") or "").strip()
+BARK_KEY = (os.environ.get("BARK_KEY") or "").strip()
+PUSHPLUS_TOKEN = (os.environ.get("PUSHPLUS_TOKEN") or "").strip()
+SERVERCHAN_KEY = (os.environ.get("SERVERCHAN_KEY") or "").strip()
+ALERT_WEBHOOK = (os.environ.get("ALERT_WEBHOOK") or "").strip()
+_alerted_pause_at = ""
 
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -116,8 +121,58 @@ app.add_middleware(
 )
 
 
+async def _post_json(url: str, payload: dict) -> None:
+    req = app.state.client.build_request("POST", url, json=payload, timeout=15.0)
+    resp = await app.state.client.send(req)
+    await resp.aread()
+
+
+async def _send_alert(title: str, body: str) -> None:
+    """Best-effort push through whichever channel is configured."""
+    jobs = []
+    if BARK_KEY:
+        url = f"https://api.day.app/{BARK_KEY}/{quote(title)}/{quote(body)}"
+        jobs.append(app.state.client.get(url, timeout=15.0))
+    if PUSHPLUS_TOKEN:
+        jobs.append(
+            _post_json(
+                "http://www.pushplus.plus/send",
+                {"token": PUSHPLUS_TOKEN, "title": title, "content": body, "template": "txt"},
+            )
+        )
+    if SERVERCHAN_KEY:
+        jobs.append(
+            _post_json(
+                f"https://sctapi.ftqq.com/{SERVERCHAN_KEY}.send",
+                {"title": title, "desp": body},
+            )
+        )
+    if ALERT_WEBHOOK:
+        jobs.append(_post_json(ALERT_WEBHOOK, {"text": f"{title}\n{body}"}))
+    if not jobs:
+        return
+    results = await asyncio.gather(*jobs, return_exceptions=True)
+    for item in results:
+        if isinstance(item, Exception):
+            log.warning("alert channel failed: %s", item)
+
+
+def _maybe_alert(reason: str, paused_at: str) -> None:
+    global _alerted_pause_at
+    if not paused_at or paused_at == _alerted_pause_at:
+        return
+    _alerted_pause_at = paused_at
+    asyncio.create_task(
+        _send_alert(
+            "Gemini 复审已熔断",
+            f"Cookie 已过期，请重新登录小号。时间：{paused_at} 原因：{reason or 'LOGIN_EXPIRED'}",
+        )
+    )
+
+
 @app.get("/health")
 async def health():
+    global _alerted_pause_at
     base = upstream_base()
     out = {
         "ok": bool(base),
@@ -138,6 +193,8 @@ async def health():
                 out["sandbox_paused"] = bool(detail.get("paused"))
                 if detail.get("pause_reason"):
                     out["pause_reason"] = detail["pause_reason"]
+                if detail.get("paused"):
+                    _maybe_alert(detail.get("pause_reason", ""), detail.get("paused_at", ""))
             except Exception:
                 pass
         except Exception as exc:
@@ -171,6 +228,8 @@ async def api_review(request: Request):
     try:
         hr = await app.state.client.get(base + "/health", timeout=10.0)
         if hr.status_code == 200 and bool(hr.json().get("paused")):
+            detail = hr.json()
+            _maybe_alert(detail.get("pause_reason", ""), detail.get("paused_at", ""))
             return JSONResponse(
                 {
                     "status": "failed",
@@ -487,7 +546,7 @@ async def _wait_health(limit: int = 30, delay: float = 2.0) -> bool:
 
 
 @app.post("/admin/tick")
-async def admin_tick(request: Request):
+async def admin_tick(request: Request, background_tasks: BackgroundTasks):
     """Called by an external scheduler: renew the sandbox or repair the chain."""
     global E2B_SANDBOX_ID, E2B_PUBLIC_BASE
     if not _tick_ok(request):
@@ -525,10 +584,7 @@ async def admin_tick(request: Request):
         )
     E2B_SANDBOX_ID = sid
     E2B_PUBLIC_BASE = new_base
-    try:
-        await asyncio.to_thread(_render_env_update, sid, new_base)
-    except Exception as exc:
-        log.warning("render env update failed: %s", exc)
+    background_tasks.add_task(_render_env_update, sid, new_base)
     healthy = await _wait_health(limit=40)
     return JSONResponse(
         {
