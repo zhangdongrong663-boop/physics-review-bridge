@@ -596,6 +596,10 @@ def _ensure_server_sync(base: str):
 
     sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
     _ensure_proxy_sync(sbx)
+    try:
+        sbx.files.write("/home/user/physics-review/public_base_url.txt", base)
+    except Exception as exc:
+        log.warning("write public_base_url failed: %s", exc)
     handle = sbx.commands.run(
         "/home/user/venv/bin/python server.py",
         background=True,
@@ -639,6 +643,10 @@ def _rebuild_sync():
             timeout=30,
         )
         _ensure_proxy_sync(sbx)
+        try:
+            sbx.files.write("/home/user/physics-review/public_base_url.txt", new_base)
+        except Exception as exc:
+            log.warning("write public_base_url failed in rebuild: %s", exc)
         sbx.commands.run(
             "/home/user/venv/bin/python server.py",
             background=True,
