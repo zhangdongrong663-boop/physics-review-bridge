@@ -1,0 +1,22 @@
+name: apply-proxy-watchdog
+on:
+  push:
+    paths:
+      - .github/workflows/apply-proxy-watchdog.yml
+  workflow_dispatch: {}
+permissions:
+  contents: write
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch app.py
+        run: python patch_proxy.py
+      - name: Commit
+        run: |
+          git config user.name "physics-review-bridge"
+          git config user.email "bot@local"
+          git add app.py
+          git commit -m "Auto-start local proxy during wake, tick, and rebuild"
+          git push
