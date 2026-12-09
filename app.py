@@ -5,12 +5,13 @@ import os
 import secrets
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import quote, urlparse
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
@@ -31,10 +32,14 @@ PUSHPLUS_TOKEN = (os.environ.get("PUSHPLUS_TOKEN") or "").strip()
 SERVERCHAN_KEY = (os.environ.get("SERVERCHAN_KEY") or "").strip()
 ALERT_WEBHOOK = (os.environ.get("ALERT_WEBHOOK") or "").strip()
 IDLE_PAUSE_SECONDS = int(os.environ.get("IDLE_PAUSE_SECONDS", "900"))
+LOGIN_TTL_SECONDS = int(os.environ.get("LOGIN_TTL_SECONDS", "900"))
+CLOUD_DIR = Path(__file__).resolve().parent / "cloud"
 _alerted_pause_at = ""
 _last_activity = time.time()
 _sandbox_paused = False
 _sandbox_lock = asyncio.Lock()
+_login_lock = asyncio.Lock()
+_login_sessions: dict[str, dict] = {}
 
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -588,8 +593,8 @@ def _rebuild_sync():
         raise
 
 
-def _render_env_update(sid: str, base: str) -> None:
-    if not (RENDER_API_KEY and RENDER_SERVICE_ID):
+def _render_env_set(updates: dict[str, str]) -> None:
+    if not (RENDER_API_KEY and RENDER_SERVICE_ID) or not updates:
         return
     import urllib.request
 
@@ -598,12 +603,235 @@ def _render_env_update(sid: str, base: str) -> None:
     with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
         items = json.loads(resp.read())
     envs = {i["envVar"]["key"]: i["envVar"]["value"] for i in items}
-    envs["E2B_SANDBOX_ID"] = sid
-    envs["E2B_PUBLIC_BASE"] = base
+    envs.update(updates)
     body = json.dumps([{"key": k, "value": v} for k, v in envs.items()]).encode()
     req = urllib.request.Request(url, data=body, method="PUT", headers=headers)
     with urllib.request.urlopen(req, timeout=30):
         pass
+
+
+def _render_env_update(sid: str, base: str) -> None:
+    _render_env_set({"E2B_SANDBOX_ID": sid, "E2B_PUBLIC_BASE": base})
+
+
+def _render_env_update_snapshot(snapshot_id: str) -> None:
+    _render_env_set({"E2B_SNAPSHOT": snapshot_id})
+
+
+def _cloud_file(name: str) -> str:
+    return (CLOUD_DIR / name).read_text(encoding="utf-8")
+
+
+def _start_cloud_login_sync() -> dict:
+    from e2b_desktop import Sandbox
+
+    if not GEMINI_UPSTREAM_PROXY:
+        raise RuntimeError("GEMINI_UPSTREAM_PROXY is not configured")
+    sbx = Sandbox.create(
+        timeout=LOGIN_TTL_SECONDS,
+        resolution=(1280, 900),
+        network={"allow_public_traffic": True},
+    )
+    sid = sbx.sandbox_id
+    try:
+        sbx.files.write("/home/user/local_proxy.py", _cloud_file("local_proxy.py"))
+        sbx.files.write("/home/user/export_cookies.py", _cloud_file("export_cookies.py"))
+        install = sbx.commands.run(
+            "python3 -m pip install --quiet websocket-client 2>&1 | tail -3",
+            timeout=120,
+        )
+        if install.exit_code != 0:
+            raise RuntimeError(f"websocket-client install failed: {install.stderr[:300]}")
+        sbx.commands.run(
+            "python3 /home/user/local_proxy.py",
+            background=True,
+            envs={"GEMINI_UPSTREAM_PROXY": GEMINI_UPSTREAM_PROXY, "LOCAL_PROXY_PORT": "18080"},
+            timeout=LOGIN_TTL_SECONDS,
+        )
+        time.sleep(2)
+        sbx.commands.run("pkill -f '[c]hrome.*gemini-login' || true", timeout=15)
+        sbx.commands.run(
+            "google-chrome --no-sandbox --disable-dev-shm-usage --no-first-run "
+            "--no-default-browser-check --remote-debugging-port=9222 "
+            "--remote-debugging-address=127.0.0.1 --remote-allow-origins=* "
+            "--user-data-dir=/home/user/gemini-login-profile "
+            "--proxy-server=http://127.0.0.1:18080 "
+            "--lang=zh-CN https://gemini.google.com/app",
+            background=True,
+            timeout=LOGIN_TTL_SECONDS,
+        )
+        for _ in range(30):
+            probe = sbx.commands.run(
+                "curl -fsS http://127.0.0.1:9222/json/version >/dev/null && echo ready || true",
+                timeout=10,
+            )
+            if "ready" in probe.stdout:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("Chrome CDP did not start")
+        sbx.stream.start(require_auth=True)
+        url = sbx.stream.get_url(auth_key=sbx.stream.get_auth_key())
+        login_id = secrets.token_urlsafe(12)
+        return {
+            "login_id": login_id,
+            "sandbox_id": sid,
+            "url": url,
+            "expires_in": LOGIN_TTL_SECONDS,
+        }
+    except Exception:
+        try:
+            sbx.kill()
+        except Exception:
+            pass
+        raise
+
+
+def _review_cookie_count(cookie_text: str) -> int:
+    return sum(
+        1
+        for line in cookie_text.splitlines()
+        if line and not line.startswith("#") and len(line.split("\t")) == 7
+    )
+
+
+def _finish_cloud_login_sync(login_id: str) -> dict:
+    global _last_activity
+    from e2b import Sandbox as E2BSandbox
+    from e2b_desktop import Sandbox as DesktopSandbox
+
+    sess = _login_sessions.get(login_id)
+    if not sess:
+        raise RuntimeError("登录会话不存在或已过期，请重新开始")
+    sid = sess["sandbox_id"]
+    desktop = None
+    try:
+        desktop = DesktopSandbox.connect(sid, timeout=LOGIN_TTL_SECONDS)
+        exported = desktop.commands.run("python3 /home/user/export_cookies.py", timeout=90)
+        if exported.exit_code != 0:
+            raise RuntimeError((exported.stderr or exported.stdout or "cookie export failed")[:500])
+        cookie_text = desktop.files.read("/home/user/gemini_cookies.txt")
+        count = _review_cookie_count(cookie_text)
+        if count < 10:
+            raise RuntimeError(
+                f"只导出 {count} 条 cookie，未检测到完整 Google 登录状态；请先在云端浏览器中完成登录"
+            )
+        if not E2B_SANDBOX_ID:
+            raise RuntimeError("review sandbox is not configured")
+        review = E2BSandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+        review.files.write("/home/user/physics-review/cookies.txt", cookie_text)
+        try:
+            base = upstream_base()
+            if base:
+                httpx.post(
+                    base + "/admin/resume",
+                    headers=internal_headers(),
+                    timeout=30.0,
+                )
+        except Exception as exc:
+            log.warning("clear review login pause failed: %s", exc)
+
+        snapshot_id = ""
+        try:
+            running = review.commands.run(
+                "pgrep -af '[c]hrome.*gemini-profile' || true", timeout=15
+            )
+            if not running.stdout.strip():
+                snap = review.create_snapshot(
+                    name=f"physics-review-profile-{time.strftime('%Y%m%d-%H%M')}",
+                    mode="filesystem",
+                )
+                snapshot_id = getattr(snap, "snapshot_id", "") or str(snap)
+        except Exception as exc:
+            log.warning("cloud snapshot after login failed: %s", exc)
+        _last_activity = time.time()
+        return {
+            "ok": True,
+            "login_id": login_id,
+            "cookies": count,
+            "snapshot": snapshot_id,
+            "sandbox_id": E2B_SANDBOX_ID,
+        }
+    finally:
+        try:
+            if desktop is not None:
+                desktop.kill()
+        except Exception:
+            pass
+        _login_sessions.pop(login_id, None)
+
+
+LOGIN_PAGE_HTML = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>物理导师 · 云端 Gemini 登录</title>
+<style>
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:760px;margin:48px auto;padding:0 20px;line-height:1.65;color:#18212b;background:#fbfcfe}
+h1{font-size:24px;margin-bottom:8px}.muted{color:#65758b}.card{border:1px solid #dce3ec;border-radius:14px;padding:22px;background:#fff;box-shadow:0 8px 30px rgba(24,33,43,.05)}
+button{border:0;border-radius:10px;padding:11px 18px;font-size:15px;cursor:pointer;margin:6px 8px 6px 0}
+#start{background:#1457d9;color:#fff}#finish{background:#0b8f5a;color:#fff}button:disabled{opacity:.5;cursor:not-allowed}
+a{color:#1457d9}pre{white-space:pre-wrap;background:#f3f6fa;border-radius:10px;padding:12px;font-size:13px}
+</style>
+</head>
+<body>
+<h1>大学物理本质导师 · 云端 Gemini 登录</h1>
+<p class="muted">登录过程完全在云端桌面里完成，不需要本机 Chrome。登录成功后，桥会自动导出 cookie、上传到复审沙箱并刷新快照。</p>
+<div class="card">
+  <button id="start">开始云端登录</button>
+  <button id="finish" disabled>我已完成登录，保存</button>
+  <p id="status" class="muted">尚未开始。</p>
+  <p id="link" hidden><a id="vnc" target="_blank" rel="noopener">打开云端浏览器（新标签页）</a></p>
+  <pre id="detail" hidden></pre>
+</div>
+<script>
+const token = new URLSearchParams(location.search).get('token') || '';
+let loginId = '';
+const $ = (id) => document.getElementById(id);
+async function api(path, body) {
+  const r = await fetch(path + '?token=' + encodeURIComponent(token), {
+    method: 'POST', headers: {'content-type': 'application/json'},
+    body: JSON.stringify(body || {})
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.detail || data.error || ('HTTP ' + r.status));
+  return data;
+}
+$('start').onclick = async () => {
+  $('start').disabled = true; $('finish').disabled = true;
+  $('status').textContent = '正在创建云端桌面（约 10–20 秒）…';
+  $('detail').hidden = true;
+  try {
+    const data = await api('/admin/login/start');
+    loginId = data.login_id;
+    $('vnc').href = data.url;
+    $('link').hidden = false;
+    $('finish').disabled = false;
+    $('status').textContent = '云端浏览器已就绪。请在新标签页里登录 Google/Gemini，确认能看到 Gemini 输入框后，再回来点“我已完成登录，保存”。';
+  } catch (e) {
+    $('status').textContent = '启动失败：' + e.message;
+    $('start').disabled = false;
+  }
+};
+$('finish').onclick = async () => {
+  if (!loginId) return;
+  $('finish').disabled = true;
+  $('status').textContent = '正在导出登录状态并上传到复审沙箱（约 10–30 秒）…';
+  try {
+    const data = await api('/admin/login/finish', {login_id: loginId});
+    $('status').textContent = '登录已保存。';
+    $('detail').hidden = false;
+    $('detail').textContent = JSON.stringify(data, null, 2);
+    $('start').disabled = false;
+  } catch (e) {
+    $('status').textContent = '保存失败：' + e.message;
+    $('finish').disabled = false;
+  }
+};
+</script>
+</body>
+</html>"""
 
 
 def _tick_ok(request: Request) -> bool:
@@ -693,6 +921,15 @@ async def admin_tick(request: Request, background_tasks: BackgroundTasks):
         E2B_PUBLIC_BASE = new_base
         healthy = await _wait_health(limit=40)
         if healthy:
+            try:
+                await app.state.client.post(
+                    new_base + "/admin/resume",
+                    headers=internal_headers(),
+                    timeout=30.0,
+                )
+                _sandbox_paused = False
+            except Exception as exc:
+                log.warning("clear inherited pause after rebuild failed: %s", exc)
             if old_sid and old_sid != sid:
                 try:
                     await asyncio.to_thread(_kill_sandbox, old_sid)
@@ -722,6 +959,115 @@ async def admin_tick(request: Request, background_tasks: BackgroundTasks):
 @app.get("/admin/tick")
 async def admin_tick_get(request: Request, background_tasks: BackgroundTasks):
     return await admin_tick(request, background_tasks)
+
+
+def _kill_desktop_sandbox(sid: str) -> None:
+    if not sid:
+        return
+    from e2b_desktop import Sandbox
+
+    try:
+        Sandbox.connect(sid, timeout=60).kill()
+    except Exception as exc:
+        log.info("kill desktop sandbox %s ignored: %s", sid, exc)
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request):
+    require_auth(request)
+    return HTMLResponse(LOGIN_PAGE_HTML, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/admin/login/start")
+async def admin_login_start(request: Request):
+    require_auth(request)
+    async with _login_lock:
+        now = time.time()
+        for lid, sess in list(_login_sessions.items()):
+            if now - float(sess.get("created") or 0) > LOGIN_TTL_SECONDS:
+                await asyncio.to_thread(_kill_desktop_sandbox, sess.get("sandbox_id", ""))
+                _login_sessions.pop(lid, None)
+        if _login_sessions:
+            for sess in list(_login_sessions.values()):
+                await asyncio.to_thread(_kill_desktop_sandbox, sess.get("sandbox_id", ""))
+            _login_sessions.clear()
+        try:
+            data = await asyncio.to_thread(_start_cloud_login_sync)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                status_code=502,
+            )
+        data["created"] = time.time()
+        _login_sessions[data["login_id"]] = data
+        return {
+            "ok": True,
+            "login_id": data["login_id"],
+            "sandbox_id": data["sandbox_id"],
+            "url": data["url"],
+            "expires_in": data["expires_in"],
+        }
+
+
+@app.post("/admin/login/finish")
+async def admin_login_finish(request: Request, background_tasks: BackgroundTasks):
+    require_auth(request)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    login_id = str((body or {}).get("login_id") or "").strip()
+    if not login_id:
+        raise HTTPException(status_code=400, detail="login_id is required")
+    async with _login_lock:
+        try:
+            data = await asyncio.to_thread(_finish_cloud_login_sync, login_id)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                status_code=502,
+            )
+    if data.get("snapshot"):
+        background_tasks.add_task(_render_env_update_snapshot, data["snapshot"])
+    return data
+
+
+@app.post("/admin/snapshot")
+async def admin_snapshot(request: Request, background_tasks: BackgroundTasks):
+    if not _tick_ok(request):
+        raise HTTPException(status_code=401, detail="unauthorized")
+    if _sandbox_paused:
+        return {"ok": True, "action": "paused", "snapshot": ""}
+    if not E2B_SANDBOX_ID:
+        raise HTTPException(status_code=503, detail="E2B sandbox is not configured")
+
+    def snapshot() -> dict:
+        from e2b import Sandbox
+
+        review = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+        running = review.commands.run(
+            "pgrep -af '[c]hrome.*gemini-profile' || true", timeout=15
+        )
+        if running.stdout.strip():
+            return {"ok": False, "action": "skipped", "reason": "chromium_running"}
+        snap = review.create_snapshot(
+            name=f"physics-review-profile-{time.strftime('%Y%m%d-%H%M')}",
+            mode="filesystem",
+        )
+        snapshot_id = getattr(snap, "snapshot_id", "") or str(snap)
+        return {"ok": True, "action": "snapshotted", "snapshot": snapshot_id}
+
+    async with _sandbox_lock:
+        try:
+            data = await asyncio.to_thread(snapshot)
+        except Exception as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                status_code=502,
+            )
+    if data.get("snapshot"):
+        background_tasks.add_task(_render_env_update_snapshot, data["snapshot"])
+    return data
 
 
 @app.post("/admin/pause")

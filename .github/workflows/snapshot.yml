@@ -1,0 +1,17 @@
+name: physics-profile-snapshot
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch: {}
+concurrency:
+  group: physics-profile-snapshot
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Freeze the latest Gemini profile into a new E2B snapshot
+        run: |
+          curl -fsS --retry 2 --max-time 300 -X POST \
+            "https://physics-review-bridge.onrender.com/admin/snapshot?token=${{ secrets.TICK_TOKEN }}"
