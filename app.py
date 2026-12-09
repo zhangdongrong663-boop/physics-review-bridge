@@ -970,7 +970,7 @@ async def admin_tick_get(request: Request, background_tasks: BackgroundTasks):
 
 @app.post("/admin/deploy")
 async def admin_deploy(request: Request):
-    """Trigger a Render deploy using the bridge's own Render API key."""
+    """Trigger a Render deploy, deduplicating retries for the same commit."""
     if not _tick_ok(request):
         raise HTTPException(status_code=401, detail="unauthorized")
     if not (RENDER_API_KEY and RENDER_SERVICE_ID):
@@ -978,6 +978,7 @@ async def admin_deploy(request: Request):
 
     import urllib.request
 
+    wanted = (request.query_params.get("commit") or "").strip().lower()
     url = f"https://api.render.com/v1/services/{RENDER_SERVICE_ID}/deploys"
     headers = {
         "Authorization": "Bearer " + RENDER_API_KEY,
@@ -985,10 +986,27 @@ async def admin_deploy(request: Request):
     }
     body = json.dumps({"clearCache": "do_not_clear"}).encode()
 
-    def trigger() -> dict:
-        req = urllib.request.Request(url, data=body, method="POST", headers=headers)
+    def call(uri: str, data: bytes | None = None, method: str = "GET") -> dict:
+        req = urllib.request.Request(uri, data=data, method=method, headers=headers)
         with urllib.request.urlopen(req, timeout=30) as resp:
             return json.loads(resp.read())
+
+    def trigger() -> dict:
+        if wanted:
+            try:
+                listing = call(url + "?limit=10")
+            except Exception:
+                listing = []
+            for item in listing or []:
+                deploy = item.get("deploy", item)
+                commit = ((deploy.get("commit") or {}).get("id") or "").lower()
+                if commit == wanted and deploy.get("status") in (
+                    "queued",
+                    "build_in_progress",
+                    "update_in_progress",
+                ):
+                    return {"already_deploying": True, **deploy}
+        return {"already_deploying": False, **call(url, body, "POST")}
 
     try:
         data = await asyncio.to_thread(trigger)
@@ -999,6 +1017,7 @@ async def admin_deploy(request: Request):
         )
     return {
         "ok": True,
+        "already_deploying": bool(data.get("already_deploying")),
         "deploy_id": data.get("id"),
         "commit": (data.get("commit") or {}).get("id"),
         "status": data.get("status"),
