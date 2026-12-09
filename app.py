@@ -131,7 +131,11 @@ async def _keepalive_loop() -> None:
                                 except Exception as exc:
                                     log.warning("keepalive ensure failed: %s", exc)
                                 if not await _wait_health(limit=15):
-                                    log.warning("keepalive: E2B still unhealthy")
+                                    log.warning("keepalive: E2B still unhealthy; rebuilding")
+                                    if await _rebuild_chain():
+                                        log.info("keepalive: rebuilt sandbox %s", E2B_SANDBOX_ID)
+                                    else:
+                                        log.warning("keepalive: rebuild failed")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -566,10 +570,16 @@ async def _ensure_awake() -> None:
             await asyncio.to_thread(_wake_sandbox)
         except Exception as exc:
             log.warning("wake sandbox failed: %s", exc)
+            if await _rebuild_chain():
+                _touch()
             return
         if await _wait_health(limit=20):
             _sandbox_paused = False
             _touch()
+        else:
+            log.warning("wake produced unhealthy sandbox; rebuilding")
+            if await _rebuild_chain():
+                _touch()
 
 
 def _renew_sandbox() -> bool:
@@ -613,7 +623,13 @@ def _rebuild_sync():
 
     old_sid = E2B_SANDBOX_ID
     sbx = Sandbox.create(
-        E2B_SNAPSHOT, timeout=3600, network={"allow_public_traffic": True}
+        E2B_SNAPSHOT,
+        timeout=3600,
+        network={"allow_public_traffic": True},
+        lifecycle={
+            "on_timeout": {"action": "pause", "mode": "full"},
+            "auto_resume": True,
+        },
     )
     sid = sbx.sandbox_id
     new_base = f"https://8000-{sid}.e2b.app"
@@ -658,6 +674,33 @@ def _render_env_set(updates: dict[str, str]) -> None:
 
 def _render_env_update(sid: str, base: str) -> None:
     _render_env_set({"E2B_SANDBOX_ID": sid, "E2B_PUBLIC_BASE": base})
+
+
+async def _rebuild_chain() -> bool:
+    """Rebuild a dead sandbox from the configured snapshot and switch to it."""
+    global E2B_SANDBOX_ID, E2B_PUBLIC_BASE, _sandbox_paused
+    if not (E2B_SNAPSHOT and E2B_API_KEY):
+        log.warning("rebuild skipped: E2B_SNAPSHOT or E2B_API_KEY missing")
+        return False
+    old_sid = E2B_SANDBOX_ID
+    try:
+        sid, new_base, old_sid = await asyncio.to_thread(_rebuild_sync)
+    except Exception as exc:
+        log.warning("rebuild failed: %s", exc)
+        return False
+    E2B_SANDBOX_ID = sid
+    E2B_PUBLIC_BASE = new_base
+    if not await _wait_health(limit=40):
+        log.warning("rebuild produced unhealthy sandbox %s", sid)
+        return False
+    _sandbox_paused = False
+    if old_sid and old_sid != sid:
+        await asyncio.to_thread(_kill_sandbox, old_sid)
+    try:
+        await asyncio.to_thread(_render_env_update, sid, new_base)
+    except Exception as exc:
+        log.warning("rebuild env update failed: %s", exc)
+    return True
 
 
 def _render_env_update_snapshot(snapshot_id: str) -> None:
