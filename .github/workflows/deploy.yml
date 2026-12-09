@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -u
-          url="https://physics-review-bridge.onrender.com/admin/deploy?token=${TICK_TOKEN}"
+          url="https://physics-review-bridge.onrender.com/admin/deploy?token=${TICK_TOKEN}&commit=${{ github.sha }}"
           for attempt in 1 2 3; do
             body=$(mktemp)
             code=$(curl -sS --max-time 45 -o "$body" -w '%{http_code}' -X POST "$url" || echo "000")
