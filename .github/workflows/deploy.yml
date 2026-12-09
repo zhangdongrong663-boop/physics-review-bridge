@@ -22,6 +22,18 @@ jobs:
       - name: Trigger Render deploy through bridge
         env:
           TICK_TOKEN: ${{ secrets.TICK_TOKEN }}
+        shell: bash
         run: |
-          curl -fsS --retry 3 --retry-delay 2 --max-time 40 -X POST \
-            "https://physics-review-bridge.onrender.com/admin/deploy?token=${TICK_TOKEN}"
+          set -u
+          url="https://physics-review-bridge.onrender.com/admin/deploy?token=${TICK_TOKEN}"
+          for attempt in 1 2 3; do
+            body=$(mktemp)
+            code=$(curl -sS --max-time 45 -o "$body" -w '%{http_code}' -X POST "$url" || echo "000")
+            echo "attempt ${attempt}: HTTP ${code}"
+            cat "$body" || true
+            if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then
+              exit 0
+            fi
+            sleep 8
+          done
+          exit 1
