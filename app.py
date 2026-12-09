@@ -408,15 +408,7 @@ async def admin_ensure(request: Request):
         from e2b import Sandbox
 
         def start_server():
-            sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
-            handle = sbx.commands.run(
-                "/home/user/venv/bin/python server.py",
-                background=True,
-                cwd="/home/user/physics-review",
-                envs=_server_env(base),
-                timeout=0,
-            )
-            return getattr(handle, "pid", None)
+            return _ensure_server_sync(base)
 
         try:
             pid = await asyncio.to_thread(start_server)
@@ -449,7 +441,7 @@ async def admin_status(request: Request):
     def inspect():
         sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
         r = sbx.commands.run(
-            "ps aux | grep -E 'server.py|uvicorn' | grep -v grep; echo '---'; "
+            "ps aux | grep -E 'server.py|uvicorn|local_proxy.py' | grep -v grep; echo '---'; "
             "ls -l /home/user/physics-review | head -20",
             timeout=15,
         )
@@ -482,6 +474,25 @@ def _server_env(base: str) -> dict:
     return envs
 
 
+def _ensure_proxy_sync(sbx) -> None:
+    """Start local_proxy.py when GEMINI_UPSTREAM_PROXY is configured and it is missing."""
+    if not GEMINI_UPSTREAM_PROXY:
+        return
+    try:
+        check = sbx.commands.run("pgrep -f '[l]ocal_proxy.py' || true", timeout=10)
+        if (check.stdout or "").strip():
+            return
+    except Exception:
+        pass
+    sbx.commands.run(
+        "/home/user/venv/bin/python local_proxy.py",
+        background=True,
+        cwd="/home/user/physics-review",
+        envs={"GEMINI_UPSTREAM_PROXY": GEMINI_UPSTREAM_PROXY, "LOCAL_PROXY_PORT": "18080"},
+        timeout=0,
+    )
+
+
 def _pause_sandbox() -> bool:
     from e2b import Sandbox
 
@@ -493,6 +504,7 @@ def _wake_sandbox() -> bool:
     from e2b import Sandbox
 
     sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+    _ensure_proxy_sync(sbx)
     sbx.set_timeout(3600)
     return True
 
@@ -525,6 +537,7 @@ def _renew_sandbox() -> bool:
     from e2b import Sandbox
 
     sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+    _ensure_proxy_sync(sbx)
     sbx.set_timeout(3600)
     return True
 
@@ -533,6 +546,7 @@ def _ensure_server_sync(base: str):
     from e2b import Sandbox
 
     sbx = Sandbox.connect(E2B_SANDBOX_ID, timeout=3600)
+    _ensure_proxy_sync(sbx)
     handle = sbx.commands.run(
         "/home/user/venv/bin/python server.py",
         background=True,
@@ -569,14 +583,7 @@ def _rebuild_sync():
             "pkill -f '[l]ocal_proxy.py' || true; pkill -f '[p]ython server.py' || true; sleep 1; true",
             timeout=30,
         )
-        if GEMINI_UPSTREAM_PROXY:
-            sbx.commands.run(
-                "/home/user/venv/bin/python local_proxy.py",
-                background=True,
-                cwd="/home/user/physics-review",
-                envs={"GEMINI_UPSTREAM_PROXY": GEMINI_UPSTREAM_PROXY, "LOCAL_PROXY_PORT": "18080"},
-                timeout=0,
-            )
+        _ensure_proxy_sync(sbx)
         sbx.commands.run(
             "/home/user/venv/bin/python server.py",
             background=True,
