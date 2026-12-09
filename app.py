@@ -672,7 +672,7 @@ def _start_cloud_login_sync() -> dict:
             raise RuntimeError("Chrome CDP did not start")
         sbx.stream.start(require_auth=True)
         url = sbx.stream.get_url(auth_key=sbx.stream.get_auth_key())
-        login_id = secrets.token_urlsafe(12)
+        login_id = sid
         return {
             "login_id": login_id,
             "sandbox_id": sid,
@@ -701,9 +701,9 @@ def _finish_cloud_login_sync(login_id: str) -> dict:
     from e2b_desktop import Sandbox as DesktopSandbox
 
     sess = _login_sessions.get(login_id)
-    if not sess:
+    sid = (sess or {}).get("sandbox_id") or login_id
+    if not sid.startswith("i"):
         raise RuntimeError("登录会话不存在或已过期，请重新开始")
-    sid = sess["sandbox_id"]
     desktop = None
     try:
         desktop = DesktopSandbox.connect(sid, timeout=LOGIN_TTL_SECONDS)
