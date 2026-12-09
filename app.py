@@ -413,8 +413,8 @@ async def admin_ensure(request: Request):
                 "/home/user/venv/bin/python server.py",
                 background=True,
                 cwd="/home/user/physics-review",
-                envs={"PUBLIC_BASE_URL": base, "BRIDGE_TOKEN": BRIDGE_TOKEN},
-                timeout=3600,
+                envs=_server_env(base),
+                timeout=0,
             )
             return getattr(handle, "pid", None)
 
@@ -538,7 +538,7 @@ def _ensure_server_sync(base: str):
         background=True,
         cwd="/home/user/physics-review",
         envs=_server_env(base),
-        timeout=3600,
+        timeout=0,
     )
     return getattr(handle, "pid", None)
 
@@ -575,14 +575,14 @@ def _rebuild_sync():
                 background=True,
                 cwd="/home/user/physics-review",
                 envs={"GEMINI_UPSTREAM_PROXY": GEMINI_UPSTREAM_PROXY, "LOCAL_PROXY_PORT": "18080"},
-                timeout=3600,
+                timeout=0,
             )
         sbx.commands.run(
             "/home/user/venv/bin/python server.py",
             background=True,
             cwd="/home/user/physics-review",
             envs=_server_env(new_base),
-            timeout=3600,
+            timeout=0,
         )
         return sid, new_base, old_sid
     except Exception:
