@@ -31,7 +31,8 @@ BARK_KEY = (os.environ.get("BARK_KEY") or "").strip()
 PUSHPLUS_TOKEN = (os.environ.get("PUSHPLUS_TOKEN") or "").strip()
 SERVERCHAN_KEY = (os.environ.get("SERVERCHAN_KEY") or "").strip()
 ALERT_WEBHOOK = (os.environ.get("ALERT_WEBHOOK") or "").strip()
-IDLE_PAUSE_SECONDS = int(os.environ.get("IDLE_PAUSE_SECONDS", "900"))
+IDLE_PAUSE_SECONDS = int(os.environ.get("IDLE_PAUSE_SECONDS", "0"))
+_keepalive_task: asyncio.Task | None = None
 LOGIN_TTL_SECONDS = int(os.environ.get("LOGIN_TTL_SECONDS", "900"))
 CLOUD_DIR = Path(__file__).resolve().parent / "cloud"
 _alerted_pause_at = ""
@@ -108,8 +109,39 @@ def mcp_response(data: dict, tool_name: str) -> JSONResponse:
     return JSONResponse({**data, "transport": "mcp", "mcp_tool": tool_name})
 
 
+async def _keepalive_loop() -> None:
+    """Renew the E2B sandbox and repair the local server every minute."""
+    await asyncio.sleep(20)
+    while True:
+        try:
+            if not _sandbox_paused:
+                if await _health_ok():
+                    await asyncio.to_thread(_renew_sandbox)
+                else:
+                    async with _sandbox_lock:
+                        if not await _health_ok():
+                            base = upstream_base()
+                            if base and E2B_SANDBOX_ID:
+                                try:
+                                    await asyncio.to_thread(_wake_sandbox)
+                                except Exception as exc:
+                                    log.warning("keepalive wake failed: %s", exc)
+                                try:
+                                    await asyncio.to_thread(_ensure_server_sync, base)
+                                except Exception as exc:
+                                    log.warning("keepalive ensure failed: %s", exc)
+                                if not await _wait_health(limit=15):
+                                    log.warning("keepalive: E2B still unhealthy")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("keepalive loop error: %s", exc)
+        await asyncio.sleep(60)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _keepalive_task
     app.state.client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None),
         follow_redirects=False,
@@ -117,9 +149,16 @@ async def lifespan(app: FastAPI):
     log.info("bridge starting; e2b=%s sandbox=%s", upstream_base(), E2B_SANDBOX_ID)
     if not BRIDGE_TOKEN:
         log.warning("BRIDGE_TOKEN is empty; public endpoints are unauthenticated")
+    _keepalive_task = asyncio.create_task(_keepalive_loop())
     try:
         yield
     finally:
+        if _keepalive_task is not None:
+            _keepalive_task.cancel()
+            try:
+                await _keepalive_task
+            except asyncio.CancelledError:
+                pass
         await app.state.client.aclose()
 
 
@@ -881,7 +920,7 @@ async def admin_tick(request: Request, background_tasks: BackgroundTasks):
             return {"ok": True, "action": "idle_paused", "sandbox_id": E2B_SANDBOX_ID}
         if await _health_ok():
             idle_seconds = int(time.time() - _last_activity)
-            if idle_seconds >= IDLE_PAUSE_SECONDS:
+            if IDLE_PAUSE_SECONDS > 0 and idle_seconds >= IDLE_PAUSE_SECONDS:
                 try:
                     paused = await asyncio.to_thread(_pause_sandbox)
                     _sandbox_paused = bool(paused)
